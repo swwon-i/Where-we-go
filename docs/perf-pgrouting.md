@@ -2,6 +2,10 @@
 
 `./gradlew pgroutingTest` 가 만든 결과(`server/build/reports/perf/pgrouting.md`)를 옮겨 둔 것이다. 측정 코드는 `server/src/test/java/com/wherewego/routing/PgRoutingCompareTest.java`. pgRouting 은 측정할 때만 DB 컨테이너에 설치했다 — 설치 명령은 측정 코드 주석에 있다.
 
+> 운영 서버(e2-small, vCPU 2, 2GB)에서 같은 측정을 돌린 결과는 [perf-server.md §9](perf-server.md). 같은 답, 그래프
+> 짓기 87% 로 결론은 같았고, 여기서 못 잰 **DB 쪽 메모리**가 채워졌다 — pgRouting 호출 하나가 DB 안에서 약
+> 200~300MB 를 더 쓴다.
+
 - 측정 시각 2026-11-10T23:33:43
 - JVM 25.0.4.1 · 최대 힙 2048MB · 코어 16
 - pgRouting 3.8.0 · 시간대 19시 · 씨앗 42 · 후보 20곳(서울 전역) · 칸마다 3회 반복, 중앙값 최소 채택

@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720" font-family="Pretendard, 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif">
+  <!--
+    시스템 구성을 노선도로 그렸다. 역 = 구성 요소, 노선 = 흐름, 음영 = 한 대의 VM.
+    색은 서울 지하철 2호선(요청) · 1호선(장소 데이터) · 3호선(그래프 데이터).
+  -->
+  <defs>
+    <style>
+      .zone-vm  { fill: #eef1f4; stroke: #eef1f4; stroke-width: 20; stroke-linejoin: round; }
+      .zone-app { fill: #dfe5ea; }
+      .line     { fill: none; stroke-width: 9; stroke-linecap: round; stroke-linejoin: round; }
+      .req      { stroke: #00a84d; }
+      .place    { stroke: #0052a4; }
+      .graph    { stroke: #ef7c1c; }
+      .spur     { fill: none; stroke: #9aa0a6; stroke-width: 4; stroke-linecap: round; }
+      .dir      { fill: none; stroke: #ffffff; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+      .stn      { fill: #ffffff; stroke: #000000; stroke-width: 3; }
+      .name     { font-size: 14px; font-weight: 700; fill: #000000; }
+      .desc     { font-size: 11.5px; fill: #555555; }
+      .zone     { font-size: 12.5px; font-weight: 700; fill: #5b6670; }
+      .zonesub  { font-size: 11.5px; fill: #5b6670; }
+      .seg      { font-size: 11px; font-weight: 600; fill: #555555; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="720" fill="#ffffff"/>
+
+  <!-- 구역 -->
+  <path class="zone-vm" d="M330 50 H1240 V460 H930 V580 H330 Z"/>
+  <text x="340" y="70" class="zone">GCP e2-small VM 한 대, Docker Compose</text>
+
+  <rect class="zone-app" x="520" y="100" width="680" height="250" rx="12"/>
+  <text x="540" y="128" class="zone">Spring Boot 4, Java 25</text>
+  <text x="540" y="145" class="zonesub">화면 파일도 여기서 내려준다</text>
+
+  <!-- 카카오 지선 -->
+  <path class="spur" d="M110 200 V330"/>
+
+  <!-- 그래프 데이터 (3호선 주황) -->
+  <path class="line graph" d="M1040 650 V200"/>
+  <polyline class="dir" points="1036,598 1040,593 1044,598"/>
+  <polyline class="dir" points="1036,483 1040,478 1044,483"/>
+  <polyline class="dir" points="1036,293 1040,288 1044,293"/>
+
+  <!-- 장소 데이터 (1호선 남색) -->
+  <path class="line place" d="M780 650 V400"/>
+  <polyline class="dir" points="776,593 780,588 784,593"/>
+  <polyline class="dir" points="776,478 780,473 784,478"/>
+
+  <!-- 요청 (2호선 초록) : API 는 DB 로 내려가고, 경로탐색은 메모리로 직진한다 -->
+  <path class="line req" d="M560 200 L640 280 H750 Q780 280 780 310 V400"/>
+  <path class="line req" d="M110 200 H1040"/>
+  <polyline class="dir" points="252,196 257,200 252,204"/>
+  <polyline class="dir" points="477,196 482,200 477,204"/>
+  <polyline class="dir" points="697,196 702,200 697,204"/>
+  <polyline class="dir" points="937,196 942,200 937,204"/>
+
+  <!-- 환승역: PostgreSQL -->
+  <rect x="740" y="378" width="340" height="44" rx="22" class="stn"/>
+  <circle cx="780" cy="400" r="6" fill="#000000"/>
+  <circle cx="1040" cy="400" r="6" fill="#000000"/>
+  <text x="910" y="405" text-anchor="middle" class="name" font-size="15">PostgreSQL 17 + PostGIS 3.5</text>
+
+  <text x="724" y="396" text-anchor="end" class="name" style="font-size:12.5px">서비스 데이터</text>
+  <text x="724" y="413" text-anchor="end" class="desc">장소, 방, 계정</text>
+  <text x="1096" y="396" class="name" style="font-size:12.5px">그래프 테이블</text>
+  <text x="1096" y="413" class="desc">빌드마다 버전을 매긴다</text>
+
+  <!-- 역 -->
+  <circle cx="110"  cy="200" r="9"  class="stn"/>
+  <circle cx="110"  cy="330" r="7"  class="stn" style="stroke:#9aa0a6"/>
+  <circle cx="400"  cy="200" r="9"  class="stn"/>
+  <circle cx="700"  cy="280" r="9"  class="stn"/>
+  <circle cx="840"  cy="200" r="9"  class="stn"/>
+  <circle cx="1040" cy="200" r="13" class="stn"/>
+  <circle cx="1040" cy="200" r="5"  fill="#000000"/>
+  <circle cx="780"  cy="530" r="9"  class="stn"/>
+  <circle cx="780"  cy="650" r="9"  class="stn"/>
+  <circle cx="1040" cy="540" r="9"  class="stn"/>
+  <circle cx="1040" cy="650" r="9"  class="stn"/>
+
+  <!-- 역 이름: 요청 -->
+  <text x="110" y="160" text-anchor="middle" class="name">사용자 브라우저</text>
+  <text x="110" y="177" text-anchor="middle" class="desc">바닐라 JS, 카카오맵 SDK</text>
+
+  <text x="130" y="327" class="name">카카오 지도 서버</text>
+  <text x="130" y="344" class="desc">배경지도는 브라우저가 직접</text>
+
+  <text x="400" y="160" text-anchor="middle" class="name">Caddy</text>
+  <text x="400" y="177" text-anchor="middle" class="desc">443만 밖으로 연다</text>
+
+  <text x="255" y="224" text-anchor="middle" class="seg">HTTPS</text>
+  <text x="480" y="224" text-anchor="middle" class="seg">8080</text>
+
+  <text x="700" y="312" text-anchor="middle" class="name">API</text>
+  <text x="700" y="329" text-anchor="middle" class="desc">로그인, 방, 장소 검색</text>
+
+  <text x="840" y="160" text-anchor="middle" class="name">경로탐색</text>
+  <text x="840" y="177" text-anchor="middle" class="desc">다익스트라 한 번, DB를 거치지 않는다</text>
+
+  <text x="1040" y="152" text-anchor="middle" class="name">인메모리 그래프</text>
+  <text x="1040" y="169" text-anchor="middle" class="desc">CSR 배열 27MB</text>
+
+  <text x="1022" y="296" text-anchor="end" class="seg">첫 요청 때 한 번 메모리로</text>
+
+  <!-- 역 이름: 장소 데이터 -->
+  <text x="760" y="527" text-anchor="end" class="name">ETL 컨테이너</text>
+  <text x="760" y="544" text-anchor="end" class="desc">매일 22:00에 받아 검수하고 반영</text>
+
+  <text x="760" y="647" text-anchor="end" class="name">LOCALDATA 파일 서버</text>
+  <text x="760" y="664" text-anchor="end" class="desc">서울 음식점 인허가 68만 건, 키 없이 받는다</text>
+
+  <!-- 역 이름: 그래프 데이터 -->
+  <text x="1060" y="537" class="name">로컬 PC에서 그래프 빌드</text>
+  <text x="1060" y="554" class="desc">OSMnx, 2분 반. 덤프로 옮긴다</text>
+
+  <text x="1060" y="647" class="name">교통 원본 데이터</text>
+  <text x="1060" y="664" class="desc">보행망, 지하철 시각표, 버스 구간</text>
+
+  <!-- 노선 안내 -->
+  <path class="line req"   d="M44 500 H76"/>
+  <text x="92" y="498" class="name">요청</text>
+  <text x="92" y="515" class="desc">사용자가 누를 때마다</text>
+
+  <path class="line place" d="M44 556 H76"/>
+  <text x="92" y="554" class="name">장소 데이터</text>
+  <text x="92" y="571" class="desc">매일 22:00에 한 번</text>
+
+  <path class="line graph" d="M44 612 H76"/>
+  <text x="92" y="610" class="name">그래프 데이터</text>
+  <text x="92" y="627" class="desc">빌드한 뒤, 서버 첫 요청 때</text>
+</svg>
