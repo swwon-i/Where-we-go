@@ -191,7 +191,7 @@ docker compose --profile etl run --rm --user "$(id -u):$(id -g)" etl etl.fetch -
 | | |
 |---|---|
 | 코드 갱신 | **main 에 푸시하면 저절로** — CI 통과 → 이미지 → 서버. 손으로 다시 돌리려면 Actions → Deploy → *Run workflow* |
-| 되돌리기 | 서버 `.env` 에 `WWG_SERVER_TAG=<이전 커밋 SHA>` → `docker compose up -d server`. 다음 배포 전에 그 줄을 지운다 |
+| 되돌리기 | 서버 `.env` 에 `WWG_SERVER_TAG=<이전 커밋 SHA>` → `docker compose up -d server`. 다음 배포 전에 그 줄을 지운다. 3일 지난 이미지는 배포 때 서버에서 지워지지만 GHCR 에 남아 있어 다시 받는다 |
 | 그래프 갱신 | 아래 참조. **`git pull` 로는 안 바뀐다** — 그래프는 코드가 아니라 DB 에 있다 |
 | 로그 | `docker compose logs --tail 100 server` · 적재는 `etl/out/logs/` |
 | 적재 기록 | 관리자 화면 `/#/admin` 또는 `ingest_run` 테이블 |

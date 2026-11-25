@@ -130,6 +130,12 @@ jobs:
           for i in $(seq 1 30); do
             if docker compose exec -T caddy wget -qO /dev/null "$url" 2>/dev/null; then
               echo "server 응답 확인 ($SHA)"
+              # 지난 배포의 서버 이미지는 <SHA> 태그가 붙은 채 남아 배포마다 쌓인다. 이 저장소에서 빌드한
+              # 이미지(라벨)만, 3일 지났고 돌고 있지 않은 것만 지운다 — ETL·PostGIS·Caddy 이미지는 건드리지 않는다.
+              # 지운 것도 GHCR 에는 남아 있어 되돌릴 때 다시 받으면 된다.
+              docker image prune -af \
+                --filter "label=org.opencontainers.image.source=https://github.com/swwon-i/Where-we-go" \
+                --filter "until=72h" >/dev/null
               docker image prune -f >/dev/null
               exit 0
             fi
