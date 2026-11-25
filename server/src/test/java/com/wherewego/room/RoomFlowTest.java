@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.wherewego.TestData;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import org.junit.jupiter.api.BeforeEach;
@@ -292,6 +293,7 @@ class RoomFlowTest {
         @Test
         @DisplayName("출발지를 정하면 스냅 결과를 숨기지 않고 돌려준다")
         void originReturnsSnapResult() throws Exception {
+            TestData.assumeActiveGraph(jdbc);
             var roomId = createRoom(owner);
 
             mvc.perform(json(put("/api/v1/rooms/" + roomId + "/members/me/origin"), owner,
@@ -309,6 +311,7 @@ class RoomFlowTest {
         @Test
         @DisplayName("역 이름으로도 정할 수 있다")
         void originByStationName() throws Exception {
+            TestData.assumeActiveGraph(jdbc);
             var roomId = createRoom(owner);
             mvc.perform(json(put("/api/v1/rooms/" + roomId + "/members/me/origin"), owner,
                             "{\"station\":\"강남\"}"))
@@ -327,6 +330,7 @@ class RoomFlowTest {
         @Test
         @DisplayName("서울 밖 좌표는 붙일 곳이 없어 409")
         void unsnappableOriginIs409() throws Exception {
+            TestData.assumeActiveGraph(jdbc);
             var roomId = createRoom(owner);
             mvc.perform(json(put("/api/v1/rooms/" + roomId + "/members/me/origin"), owner,
                             """
@@ -338,6 +342,8 @@ class RoomFlowTest {
         @Test
         @DisplayName("참가하지 않은 방에는 출발지를 못 정한다")
         void nonMemberCannotSetOrigin() throws Exception {
+            // 역 이름은 회원 확인보다 먼저 그래프에서 찾는다 — 그래프가 없으면 403 까지 가지 않는다
+            TestData.assumeActiveGraph(jdbc);
             var roomId = createRoom(owner);
             mvc.perform(json(put("/api/v1/rooms/" + roomId + "/members/me/origin"), guest,
                             "{\"station\":\"강남\"}"))
@@ -347,6 +353,7 @@ class RoomFlowTest {
         @Test
         @DisplayName("내 출발지만 보이는 게 아니라 남의 것도 보인다 — 행렬의 행이 된다")
         void othersOriginsAreVisible() throws Exception {
+            TestData.assumeActiveGraph(jdbc);
             var roomId = createRoom(owner);
             join(guest, roomId);
             mvc.perform(json(put("/api/v1/rooms/" + roomId + "/members/me/origin"), guest,
@@ -368,6 +375,7 @@ class RoomFlowTest {
     class Bookmarks {
 
         private long anyPoiId() {
+            TestData.assumeActivePoi(jdbc);
             return jdbc.queryForObject(
                     "SELECT id FROM poi WHERE status = 'ACTIVE' ORDER BY id LIMIT 1", Long.class);
         }
@@ -457,6 +465,7 @@ class RoomFlowTest {
         @Test
         @DisplayName("출발지와 후보가 둘 다 있어야 참이다 — 계산 완료가 아니라 계산 가능 여부다")
         void needsBothSides() throws Exception {
+            TestData.assumeActiveGraph(jdbc);
             var roomId = createRoom(owner);
 
             mvc.perform(get("/api/v1/rooms/" + roomId).session(owner))

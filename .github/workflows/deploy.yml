@@ -1,0 +1,141 @@
+# main 의 CI 가 통과하면 서버 이미지를 빌드해 GHCR 에 올리고, 운영 서버가 그것을 받아 띄운다.
+#
+#   CI(main) 통과 → 이미지 빌드 → ghcr.io/swwon-i/where-we-go-server:{커밋 SHA, latest}
+#                 → SSH: git pull → DB 마이그레이션 → 이미지 pull → server 재시작 → 헬스 확인
+#
+# 서버는 컴파일하지 않는다. 2GB 서버에서 Gradle·npm 빌드가 메모리를 다 먹던 것을 Actions 로 옮겼다.
+# 필요한 저장소 Secrets 는 docs/deploy.md "자동 배포" 절에 있다.
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  # 손으로 다시 배포할 때. main 의 최신 커밋을 올린다.
+  workflow_dispatch:
+
+# 배포는 한 번에 하나만. 뒤에 온 것이 앞의 것을 끊지 않고 기다린다 — 마이그레이션 도중에 끊기면 곤란하다.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/swwon-i/where-we-go-server
+
+jobs:
+  image:
+    name: 이미지 빌드 · GHCR
+    # CI 가 성공한 main 푸시만. PR 에서 돈 CI 는 여기로 오지 않는다(branches 필터 + event 확인).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: 배포할 커밋
+        id: sha
+        run: echo "sha=${{ github.event.workflow_run.head_sha || github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.sha.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.sha.outputs.sha }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.sha.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: 서버에 배포
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: SSH 준비
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: 배포
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          SHA: ${{ needs.image.outputs.sha }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # 토큰은 명령줄이 아니라 표준입력으로 넘긴다 — 서버의 ps·셸 기록에 남지 않는다.
+        # 이 작업의 GITHUB_TOKEN 은 작업이 끝나면 만료되고, 서버에서도 끝에 로그아웃한다.
+        run: |
+          remote() { ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$USER@$HOST" "$@"; }
+
+          printf '%s' "$GHCR_TOKEN" | remote "docker login ghcr.io -u '$GHCR_USER' --password-stdin" >/dev/null
+
+          remote "SHA=$SHA bash -s" <<'REMOTE'
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          cd ~/Where-we-go
+
+          echo "── 코드 (compose · Caddyfile · 마이그레이션 · ETL)"
+          # 서버에서 고친 파일이 있거나 갈라졌으면 여기서 멈춘다 — 덮어쓰지 않는다
+          git fetch --quiet origin main
+          git checkout --quiet main
+          git merge --ff-only --quiet "$SHA"
+
+          echo "── 이미지"
+          export WWG_SERVER_TAG="$SHA"
+          docker compose pull server
+
+          echo "── 마이그레이션"
+          docker compose --profile migrate run --rm flyway
+
+          echo "── 재시작"
+          docker compose up -d --no-build server caddy
+
+          echo "── 헬스 확인"
+          # 로그인 없이 열린 API 를 compose 내부망으로 부른다. 8080 은 밖에 열려 있지 않다.
+          url='http://server:8080/api/v1/places/nearby?lng=127.0276&lat=37.4979&radius=200'
+          for i in $(seq 1 30); do
+            if docker compose exec -T caddy wget -qO /dev/null "$url" 2>/dev/null; then
+              echo "server 응답 확인 ($SHA)"
+              docker image prune -f >/dev/null
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "server 가 150초 안에 응답하지 않았다" >&2
+          docker compose logs --tail 80 server >&2
+          exit 1
+          REMOTE

@@ -7,10 +7,15 @@
 #   - 앞에 Caddy 를 둔다. 80/443 만 열고 HTTPS 인증서(Let's Encrypt)를 알아서 받고 갱신한다
 #   - 서버의 8080 을 밖에 열지 않는다. Caddy 만 compose 내부망으로 붙는다
 #   - 로그인 쿠키를 HTTPS 전용으로, 가입·로그인·방 만들기에 횟수 제한
+#   - 서버 이미지를 여기서 빌드하지 않는다. GitHub Actions 가 빌드해 GHCR 에 올린 것을 받는다
+#     (.github/workflows/deploy.yml). 메모리 2GB 서버에서 Gradle·npm 빌드를 돌리지 않기 위해서다
 #
 # 도메인이 없으면 공인 IP 로 만든 무료 이름을 쓴다: 3.35.1.2 → 3-35-1-2.sslip.io
 services:
   server:
+    build: !reset null
+    # 기본은 main 의 최신. 되돌리려면 .env 에 WWG_SERVER_TAG=<커밋 SHA> 를 넣고 `docker compose up -d server`
+    image: ghcr.io/swwon-i/where-we-go-server:${WWG_SERVER_TAG:-latest}
     # 기본 파일의 "8080:8080" 을 지운다. 밖에서는 Caddy(443)로만 들어온다.
     ports: !reset []
     environment:

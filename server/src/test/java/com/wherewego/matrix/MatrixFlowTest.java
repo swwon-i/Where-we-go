@@ -9,6 +9,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import com.wherewego.TestData;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import org.junit.jupiter.api.BeforeEach;
@@ -63,6 +64,9 @@ class MatrixFlowTest {
 
     @BeforeEach
     void setUpRoom() throws Exception {
+        // 출발지를 역 이름으로 정하고 행렬을 실제 그래프로 돌린다
+        TestData.assumeActiveGraph(jdbc);
+
         owner = signUp("행렬주인", "matrix_owner");
         guest = signUp("행렬손님", "matrix_guest");
 

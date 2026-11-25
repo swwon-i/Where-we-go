@@ -7,7 +7,11 @@
 인터넷 ──443──▶ Caddy ──▶ server:8080 ──▶ db:5432
                 (인증서 자동)   (밖에 안 열림)   (127.0.0.1 만)
 cron 22:00 ──▶ etl 컨테이너: fetch → ingest
+
+main 푸시 ──▶ GitHub Actions: 테스트 → 이미지 빌드 → GHCR ──SSH──▶ 서버: pull · 마이그레이션 · 재시작
 ```
+
+서버는 이미지를 **빌드하지 않고 받기만 한다**. 빌드(Gradle·npm)는 Actions 에서 한다 — [자동 배포](#자동-배포-github-actions).
 
 **1번(서버 만들기)만 업체마다 다르고, 3번부터는 완전히 같다.** 처음이면 반나절쯤 걸리는데
 대부분 콘솔 클릭과 명령어 붙여 넣기다.
@@ -19,9 +23,10 @@ cron 22:00 ──▶ etl 컨테이너: fetch → ingest
 | 메모리 | **2GB** + 스왑 2GB | 평소 DB ~0.3GB + 서버 ~0.4GB. 적재가 돌 때 ETL 이 0.28GB 더 쓴다 (잰 값, 나눠 읽기 전에는 1.4GB 였다) |
 | 디스크 | **30GB** | DB 약 2.3GB. raw 는 최근 7회차만, 검수 기록은 30회차만 남는다 |
 | OS | Ubuntu 24.04 LTS | |
-| CPU | x86 · ARM 아무거나 | 쓰는 이미지(PostGIS · Java · Python · Caddy)가 둘 다 지원한다 |
+| CPU | **x86 (amd64)** | 서버 이미지를 Actions 에서 `linux/amd64` 로만 빌드한다. ARM 서버라면 deploy.yml 의 `platforms` 에 `linux/arm64` 를 더한다 |
 
-서버에서 **이미지를 빌드할 때**(Gradle·npm) 메모리가 가장 많이 든다. 스왑을 먼저 잡는다.
+예전에는 서버에서 이미지를 빌드했고, 그때 Gradle·npm 이 2GB 를 넘겨 스왑으로 밀렸다.
+지금은 빌드를 Actions 로 옮겨서 서버는 받은 이미지를 띄우기만 한다. 스왑은 적재(ETL)가 겹칠 때를 위해 그대로 잡는다.
 
 ## 1. 서버 만들기
 
@@ -153,8 +158,10 @@ rm ~/wwg.dump
 
 ## 6. 띄우기
 
+서버 이미지는 GHCR 에 있다. 처음 한 번은 [자동 배포](#자동-배포-github-actions) 설정을 마친 뒤
+GitHub → Actions → **Deploy** → *Run workflow* 로 띄운다(받기 · 마이그레이션 · 재시작을 다 한다). 그다음:
+
 ```bash
-docker compose up -d --build        # 처음엔 이미지 빌드로 10분 안팎
 docker compose ps                   # db · server · caddy 가 Up
 docker compose logs -f caddy        # "certificate obtained successfully" 가 보이면 HTTPS 준비 끝
 ```
@@ -183,7 +190,8 @@ docker compose --profile etl run --rm --user "$(id -u):$(id -g)" etl etl.fetch -
 
 | | |
 |---|---|
-| 코드 갱신 | `git pull && docker compose up -d --build` |
+| 코드 갱신 | **main 에 푸시하면 저절로** — CI 통과 → 이미지 → 서버. 손으로 다시 돌리려면 Actions → Deploy → *Run workflow* |
+| 되돌리기 | 서버 `.env` 에 `WWG_SERVER_TAG=<이전 커밋 SHA>` → `docker compose up -d server`. 다음 배포 전에 그 줄을 지운다 |
 | 그래프 갱신 | 아래 참조. **`git pull` 로는 안 바뀐다** — 그래프는 코드가 아니라 DB 에 있다 |
 | 로그 | `docker compose logs --tail 100 server` · 적재는 `etl/out/logs/` |
 | 적재 기록 | 관리자 화면 `/#/admin` 또는 `ingest_run` 테이블 |
@@ -247,6 +255,49 @@ docker compose exec caddy wget -qO- \
 
 **역 이름은 퍼센트 인코딩해야 한다.** 한글을 그대로 쿼리에 넣으면 톰캣이 400 을 준다
 (`%EC%B2%AD%EB%9F%89%EB%A6%AC` = 청량리, `%ED%9A%8C%EA%B8%B0` = 회기).
+
+## 자동 배포 (GitHub Actions)
+
+| 워크플로 | 언제 | 하는 일 |
+|---|---|---|
+| [`ci.yml`](../.github/workflows/ci.yml) | 모든 푸시 · PR | 서버 `gradlew test` · ETL `pytest` · 웹 `vite build`. 테스트 DB 는 빈 PostGIS + 마이그레이션 |
+| [`deploy.yml`](../.github/workflows/deploy.yml) | main 의 CI 가 통과하면 | 이미지 빌드 → `ghcr.io/swwon-i/where-we-go-server:{SHA, latest}` → SSH 로 서버에서 git 맞추기 · pull · Flyway · 재시작 · 헬스 확인 |
+
+CI 의 DB 에는 그래프·POI 가 없다. 그것이 있어야 하는 테스트(행렬, 역 이름 출발지, POI 북마크)는
+**건너뛰고**(`TestData.assume…`), 데이터가 든 로컬 DB 에서만 돈다. 그래프를 바꾸는 코드는 로컬에서 테스트를 돌리고 푸시한다.
+
+### 처음 한 번: SSH 키와 Secrets
+
+Actions 가 서버에 들어갈 **배포 전용 키**를 만든다. 개인 키는 GitHub Secrets 에만 두고 다른 데 쓰지 않는다.
+
+1. 로컬(PowerShell)에서 키를 만든다. 암호(passphrase)는 비워 둔다 — Actions 가 입력할 수 없다
+   ```powershell
+   ssh-keygen -t ed25519 -C github-actions-deploy -f $HOME\.ssh\wwg_deploy
+   ```
+2. 서버(SSH)에서 공개 키를 등록하고, 서버의 호스트 키를 뽑는다
+   ```bash
+   echo '<wwg_deploy.pub 의 한 줄>' >> ~/.ssh/authorized_keys
+   echo "<고정 IP> $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"   # → DEPLOY_KNOWN_HOSTS
+   whoami                                                                # → DEPLOY_USER
+   ```
+   호스트 키를 서버에서 직접 뽑아 두면 Actions 가 엉뚱한 서버에 붙는 일(중간자)을 막는다.
+3. GitHub 저장소 → Settings → Secrets and variables → Actions → *New repository secret*
+
+   | 이름 | 값 |
+   |---|---|
+   | `DEPLOY_HOST` | 서버 고정 IP |
+   | `DEPLOY_USER` | 2번의 `whoami` |
+   | `DEPLOY_SSH_KEY` | `wwg_deploy`(개인 키) 파일 내용 전체 — `-----BEGIN` 부터 `END-----` 줄까지 |
+   | `DEPLOY_KNOWN_HOSTS` | 2번에서 뽑은 한 줄 |
+
+   GHCR 로그인은 따로 필요 없다. 작업마다 나오는 `GITHUB_TOKEN` 으로 서버에서 로그인하고, 끝나면 로그아웃한다.
+4. 서버의 저장소는 **main 에, 고친 파일 없이** 둔다. 배포는 fast-forward 로만 받으므로, 서버에서 파일을 고쳐 두면 거기서 멈춘다(덮어쓰지 않는다)
+5. SSH(22) 는 GitHub 러너가 들어올 수 있어야 한다. 러너 IP 는 매번 바뀌므로 `default-allow-ssh` 를 내 IP 로 좁혔다면 배포가 막힌다
+
+### 배포가 실패하면
+
+Actions 로그의 `── 코드` / `── 이미지` / `── 마이그레이션` / `── 재시작` / `── 헬스 확인` 중 어디서 멈췄는지 본다.
+헬스 확인에서 실패하면 server 로그 80줄이 같이 찍힌다. 이전 이미지로 돌리는 방법은 [운영](#운영) 표의 *되돌리기*.
 
 ## 성능 측정 — 링크를 돌리기 전에만
 
