@@ -356,3 +356,120 @@ class TestPruneHistory:
             ids = self._runs(cur, 2)
             self._runs(cur, 3, with_raw=False)
             assert prune_history(conn, "TEST_PRUNE", raw_keep=2, validation_keep=2) == (0, 0)
+
+
+@pytest.mark.skipif(not _db_up(), reason="DB 가 없으면 건너뛴다")
+class TestTransactionBoundaries:
+    """tx1 raw · tx2 staging · tx3 검수+serving+SUCCESS. 어디서 깨지든 serving 과 검수 기록은 그대로다.
+
+    실제로 커밋하는 테스트라 끝나면 이 원천(TEST_TX)의 흔적을 모두 지운다.
+    """
+
+    CODE = "TEST_TX"
+    CATEGORY = "트랜잭션시험업태"
+
+    @pytest.fixture
+    def conn(self):
+        from etl.db import connect
+        c = connect()
+        self._purge(c)
+        yield c
+        if not c.closed:
+            c.rollback()
+            self._purge(c)
+            c.close()
+
+    def _purge(self, c):
+        with c.cursor() as cur:
+            runs = "(SELECT id FROM ingest_run WHERE source = %(src)s)"
+            cur.execute(f"DELETE FROM validation_result WHERE run_id IN {runs}", {"src": self.CODE})
+            cur.execute(f"DELETE FROM poi_staging WHERE run_id IN {runs}", {"src": self.CODE})
+            cur.execute(f"DELETE FROM poi_raw WHERE run_id IN {runs}", {"src": self.CODE})
+            cur.execute("DELETE FROM poi WHERE source = %(src)s", {"src": self.CODE})
+            cur.execute("DELETE FROM ingest_run WHERE source = %(src)s", {"src": self.CODE})
+            cur.execute("DELETE FROM category_map WHERE category_raw = %s", (self.CATEGORY,))
+        c.commit()
+
+    def _source(self, tmp_path):
+        from etl.sources import Source
+
+        def row(mgmt, name):
+            r = dict.fromkeys(KOREAN_HEADER, "")
+            r.update({"관리번호": mgmt, "사업장명": name, "업태구분명": self.CATEGORY,
+                      "영업상태명": "영업/정상", "인허가일자": "2020-01-01",
+                      "좌표정보(X)": "198000", "좌표정보(Y)": "451000"})
+            return r
+
+        path = tmp_path / "tx.csv"
+        # 한 행은 정상, 한 행은 상호명이 비어 NAME_MISSING(ERROR) 에 걸린다
+        pd.DataFrame([row("TX-1", "가게"), row("TX-2", "")], columns=KOREAN_HEADER).to_csv(
+            path, index=False, encoding="cp949")
+        return Source(code=self.CODE, label="트랜잭션 시험", path=path)
+
+    def _counts(self, c, run_id):
+        with c.cursor() as cur:
+            out = {}
+            for table in ("poi_raw", "poi_staging", "validation_result"):
+                cur.execute(f"SELECT count(*) FROM {table} WHERE run_id = %s", (run_id,))
+                out[table] = cur.fetchone()[0]
+            cur.execute("SELECT count(*) FROM poi WHERE source = %s", (self.CODE,))
+            out["poi"] = cur.fetchone()[0]
+            cur.execute("SELECT status, error_message FROM ingest_run WHERE id = %s", (run_id,))
+            out["status"], out["error"] = cur.fetchone()
+        return out
+
+    def _last_run(self, c):
+        with c.cursor() as cur:
+            cur.execute("SELECT max(id) FROM ingest_run WHERE source = %s", (self.CODE,))
+            return cur.fetchone()[0]
+
+    def test_success_commits_every_stage(self, conn, tmp_path):
+        from etl.ingest import ingest_source
+        got = ingest_source(conn, self._source(tmp_path), None, force=True)
+        c = self._counts(conn, got["run_id"])
+        assert c["status"] == "SUCCESS"
+        assert (c["poi_raw"], c["poi_staging"], c["validation_result"], c["poi"]) == (2, 2, 1, 1)
+
+    def test_staging_failure_keeps_raw_only(self, conn, tmp_path, monkeypatch):
+        import etl.ingest as ingest
+
+        def boom(*a, **k):
+            raise RuntimeError("변환 실패")
+        monkeypatch.setattr(ingest, "build_staging", boom)
+        with pytest.raises(RuntimeError):
+            ingest.ingest_source(conn, self._source(tmp_path), None, force=True)
+
+        c = self._counts(conn, self._last_run(conn))
+        assert c["status"] == "FAILED" and c["error"].startswith("[tx2 staging]")
+        # raw 는 tx1 에서 커밋돼 원인 조사용으로 남는다
+        assert (c["poi_raw"], c["poi_staging"], c["validation_result"], c["poi"]) == (2, 0, 0, 0)
+
+    def test_serving_failure_rolls_back_validation_and_serving(self, conn, tmp_path, monkeypatch):
+        """tx3 은 한 덩어리다. 검수 기록은 API 가 읽으니 serving 과 같이 사라져야 한다."""
+        import etl.ingest as ingest
+
+        def boom(*a, **k):
+            raise RuntimeError("폐업 처리 실패")
+        # UPSERT 는 이미 실행된 뒤에 깨진다 — 그래도 poi 에 남으면 안 된다
+        monkeypatch.setattr(ingest, "mark_vanished_as_closed", boom)
+        with pytest.raises(RuntimeError):
+            ingest.ingest_source(conn, self._source(tmp_path), None, force=True)
+
+        c = self._counts(conn, self._last_run(conn))
+        assert c["status"] == "FAILED" and c["error"].startswith("[tx3 serving]")
+        assert (c["poi_raw"], c["poi_staging"], c["validation_result"], c["poi"]) == (2, 2, 0, 0)
+
+    def test_failed_run_is_not_a_baseline(self, conn, tmp_path, monkeypatch):
+        """실패한 회차가 raw · staging 을 남겨도 같은 파일 재실행은 SKIPPED 가 아니라 다시 적재다."""
+        import etl.ingest as ingest
+        source = self._source(tmp_path)
+        real = ingest.mark_vanished_as_closed
+        monkeypatch.setattr(ingest, "mark_vanished_as_closed",
+                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+        with pytest.raises(RuntimeError):
+            ingest.ingest_source(conn, source, None, force=False)
+
+        monkeypatch.setattr(ingest, "mark_vanished_as_closed", real)
+        got = ingest.ingest_source(conn, source, None, force=False)
+        assert got["status"] == "SUCCESS"
+        assert self._counts(conn, got["run_id"])["poi"] == 1

@@ -1,18 +1,19 @@
 """인허가 CSV 적재 — 단일 진입점.
 
     CSV (CP949)
-        │  COPY 벌크 로드
-        ▼
-    poi_raw          원본 그대로. 제약 없음
-        │  타입 변환 · 좌표 변환(5174 → 5186) · 중복 제거
-        ▼
-    poi_staging
-        │  검수 규칙 (etl/validate/rules/*.sql)
-        ▼
-    validation_result
-        │  ERROR 제외분만 UPSERT
-        ▼
-    poi              API 가 읽는 유일한 테이블
+        │  COPY 벌크 로드                                        ┐ tx1 커밋
+        ▼                                                        │
+    poi_raw          원본 그대로. 제약 없음                       ┘
+        │  타입 변환 · 좌표 변환(5174 → 5186) · 중복 제거         ┐ tx2 커밋
+        ▼                                                        │
+    poi_staging                                                  ┘
+        │  검수 규칙 (etl/validate/rules/*.sql)                   ┐
+        ▼                                                        │
+    validation_result                                            │ tx3 커밋
+        │  ERROR 제외분만 UPSERT · 사라진 것은 CLOSED              │ (하나라도 깨지면
+        ▼                                                        │  전부 롤백)
+    poi              API 가 읽는 유일한 테이블                     │
+    ingest_run       SUCCESS + 건수                              ┘
 
 원칙 (계획서 §6·§7)
 -------------------
@@ -22,6 +23,9 @@
   전체분 재적재가 일 변동분으로 갱신한 영업상태를 덮어쓰기 때문이다.
 * 폐업은 삭제가 아니라 `status='CLOSED'`. 소멸(파일에서 사라짐)은 별개 사건으로 센다.
 * 실패하면 회차를 FAILED 로 남기고 **serving 은 건드리지 않는다**.
+* 트랜잭션 경계는 계층이 아니라 **누가 그 결과를 보느냐**로 정한다. ETL 만 보는 raw · staging 은
+  단계마다 커밋해 실패 원인을 남기고, API 가 읽는 검수 기록 · poi 와 다음 회차가 믿는 SUCCESS 는
+  tx3 하나로 묶는다. 실패한 회차의 raw · staging 은 SUCCESS 가 아니므로 비교 기준이 되지 않는다.
 
 사용법
 -----
@@ -606,13 +610,23 @@ def ingest_source(conn, source: Source, limit: int | None, force: bool) -> dict:
 
     run_id = start_run(conn, source, "FULL", digest)
     prev_run_id = previous_successful_run(conn, source.code, run_id)
-    conn.commit()  # 회차 시작은 먼저 확정해 둔다 — 실패해도 기록이 남아야 한다
+    conn.commit()  # tx0 — 회차 시작은 먼저 확정해 둔다. 실패해도 기록이 남아야 한다
 
+    # 트랜잭션 경계는 계층이 아니라 "누가 그 결과를 보느냐"로 정한다.
+    #   tx1 raw      ETL 만 본다 → 따로 커밋. 뒤에서 깨져도 원본이 DB 에 남아 원인을 SQL 로 본다
+    #   tx2 staging  ETL 만 본다 → 따로 커밋. 실패한 회차의 staging 은 아무도 기준으로 삼지 않는다
+    #                (비교·SKIPPED 판단은 SUCCESS 회차만 본다)
+    #   tx3 검수 + serving + 회차 SUCCESS → 하나로. validation_result 는 API 가 읽고,
+    #                poi · 폐업 처리 · SUCCESS 는 서로를 전제로 하는 한 사실이다
+    stage = "tx1 raw"
     try:
         raw_rows = copy_raw(conn, run_id, source, limit)
+        conn.commit()
         print(f"   raw      {raw_rows:,}행")
 
+        stage = "tx2 staging"
         stg_rows, outside = build_staging(conn, run_id)
+        conn.commit()
         print(f"   staging  {stg_rows:,}행 (중복 제거 {raw_rows - stg_rows:,})")
         # 검수 규칙이 아니라 계기판이다. bbox 는 실제 행정경계가 아니라 넉넉한 사각형이라
         # 몇 건이 밖에 있는지는 의미가 없다 — 의미 있는 것은 **자릿수**다.
@@ -623,6 +637,7 @@ def ingest_source(conn, source: Source, limit: int | None, force: bool) -> dict:
         elif outside:
             print(f"   (경계 밖 {outside}건 — 정상 범위)")
 
+        stage = "tx3 serving"
         rule_counts = run_validations(conn, run_id, prev_run_id)
         for rule, n in rule_counts.items():
             print(f"     {rule:<22} {n:>8,}")
@@ -631,15 +646,6 @@ def ingest_source(conn, source: Source, limit: int | None, force: bool) -> dict:
         upsert_serving(conn, run_id, source.code)
         vanished_closed = mark_vanished_as_closed(conn, source.code, run_id)
         counts = diff_against_previous(conn, run_id, prev_run_id)
-
-        keep = [run_id] + ([prev_run_id] if prev_run_id else [])
-        pruned = prune_staging(conn, source.code, keep)
-        if pruned:
-            print(f"   staging 정리 {pruned:,}행 (현재·직전 회차만 보존)")
-        raw_pruned, val_pruned = prune_history(conn, source.code)
-        if raw_pruned or val_pruned:
-            print(f"   오래된 기록 정리 — raw {raw_pruned:,}행 (최근 {RAW_KEEP_RUNS}회차 보존) · "
-                  f"검수 {val_pruned:,}행 (최근 {VALIDATION_KEEP_RUNS}회차 보존)")
 
         with conn.cursor() as cur:
             cur.execute(
@@ -659,16 +665,47 @@ def ingest_source(conn, source: Source, limit: int | None, force: bool) -> dict:
               f"폐업 전환 {counts['closed']:,}")
         if vanished_closed:
             print(f"   원본에서 사라져 폐업 처리 {vanished_closed:,}건 (poi 에서 지우지 않는다)")
-        return {"status": "SUCCESS", "run_id": run_id}
 
     except Exception as e:  # noqa: BLE001 — 어떤 실패든 회차에 남기고 serving 은 보존한다
+        # 되돌리는 것은 진행 중이던 트랜잭션 하나뿐이다. 앞 단계에서 커밋한 raw · staging 은 남아
+        # 무엇이 깨졌는지 볼 수 있다. 정리는 아래 cleanup 이 보관 한도 안에서 한다.
         conn.rollback()
         finish_run(conn, run_id, "FAILED", dict.fromkeys(
             ["duration", "total", "valid", "rejected", "new", "kept", "vanished", "closed"], 0),
-            error=str(e)[:2000])
+            error=f"[{stage}] {e}"[:2000])
         conn.commit()
-        print(f"   → FAILED: {e}", file=sys.stderr)
+        print(f"   → FAILED ({stage}): {e}", file=sys.stderr)
+        cleanup(conn, source.code, run_id, prev_run_id)
         raise
+
+    cleanup(conn, source.code, run_id, prev_run_id)
+    return {"status": "SUCCESS", "run_id": run_id}
+
+
+def cleanup(conn, source_code: str, run_id: int, prev_run_id: int | None) -> None:
+    """오래된 staging · raw · 검수 기록 정리. 별도 트랜잭션이고 실패해도 회차 결과는 그대로다.
+
+    성공·실패 둘 다 돈다. 실패한 회차도 raw · staging 을 커밋해 두므로, 실패가 며칠 이어지면
+    정리하지 않는 한 회차마다 수십만 행씩 쌓인다. staging 은 이번 회차(실패면 원인 조사용)와
+    직전 성공 회차(다음 비교 기준)만 남긴다.
+    """
+    if conn.closed:
+        return
+    try:
+        keep = [run_id] + ([prev_run_id] if prev_run_id else [])
+        # 성공했다면 이번 회차가 새 비교 기준이고, 실패했다면 직전 성공 회차가 그대로 기준이다.
+        pruned = prune_staging(conn, source_code, keep)
+        raw_pruned, val_pruned = prune_history(conn, source_code)
+        conn.commit()
+    except Exception as e:  # noqa: BLE001 — 정리 실패는 적재 결과를 바꾸지 않는다
+        conn.rollback()
+        print(f"   (정리 실패 — 다음 회차에 다시 한다: {e})", file=sys.stderr)
+        return
+    if pruned:
+        print(f"   staging 정리 {pruned:,}행 (이번·직전 성공 회차만 보존)")
+    if raw_pruned or val_pruned:
+        print(f"   오래된 기록 정리 — raw {raw_pruned:,}행 (최근 {RAW_KEEP_RUNS}회차 보존) · "
+              f"검수 {val_pruned:,}행 (최근 {VALIDATION_KEEP_RUNS}회차 보존)")
 
 
 def main(argv: list[str] | None = None) -> int:

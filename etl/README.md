@@ -94,11 +94,27 @@ serving `poi` 646,418건 — ACTIVE 154,669 / CLOSED 491,749.
 ### 알아둘 것
 
 - **좌표 변환은 여기서만** 한다. DB는 `ST_Transform` 을 쓰지 않는다 (`verify_db_crs.py` 참조)
-- staging 적재 직후 **`ANALYZE poi_staging` 이 필수**다. 트랜잭션 안이라 autoanalyze 가 손대지 못하는데,
+- staging 적재 직후 **`ANALYZE poi_staging` 이 필수**다. autoanalyze 는 커밋 직후 바로 돌지 않는데,
   통계가 낡으면 `DUPLICATE_NAME_ADDR` 조인이 nested loop 로 풀려 **8분 넘게** 걸린다 (실측)
-- `poi_staging` 은 현재·직전 회차만 남기고 정리한다. 안 그러면 회차마다 수십만 행씩 쌓여
-  일일 자동 실행 열흘이면 500만 행이 된다
-- 실패하면 회차가 FAILED 로 남고 **serving 은 무변경**이다 (단일 트랜잭션)
+- `poi_staging` 은 이번·직전 성공 회차만 남기고 정리한다. 안 그러면 회차마다 수십만 행씩 쌓여
+  일일 자동 실행 열흘이면 500만 행이 된다. 정리는 성공·실패 모두 끝에 별도 트랜잭션으로 돈다
+
+### 트랜잭션 경계
+
+경계는 계층이 아니라 **누가 그 결과를 보느냐**로 정했다.
+
+| | 커밋하는 것 | 누가 보나 | 여기서 깨지면 |
+|---|---|---|---|
+| tx0 | `ingest_run` RUNNING | 운영자 | — |
+| tx1 | `poi_raw` | ETL | 롤백. FAILED |
+| tx2 | `poi_staging` | ETL | 롤백. raw 는 남아 원인을 SQL 로 본다 |
+| tx3 | `validation_result` · `poi` · 폐업 처리 · `ingest_run` SUCCESS | **API · 다음 회차** | 롤백. raw · staging 은 남고 serving 은 직전 상태 |
+
+- tx3 을 쪼개지 않는다. UPSERT 만 커밋되면 사라진 가게가 ACTIVE 로 남고, SUCCESS 가 빠지면 다음 회차가
+  한 회차 전과 비교하며, SUCCESS 가 먼저면 다음 실행이 같은 해시라 SKIPPED 해 영영 반영되지 않는다
+- 실패한 회차의 raw · staging 은 SUCCESS 가 아니므로 비교 기준(`previous_successful_run`)도,
+  SKIPPED 판단(`unchanged_since_last_run`)도 되지 않는다. 오류 메시지 앞에 `[tx2 staging]` 처럼 단계가 붙는다
+- 이어서 재시작은 하지 않는다. 실패하면 다음 실행이 새 회차로 처음부터 돈다 (몇 분짜리라)
 
 ## 일일 자동 실행
 
