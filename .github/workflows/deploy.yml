@@ -2,6 +2,7 @@
 #
 #   CI(main) 통과 → 이미지 빌드 → ghcr.io/swwon-i/where-we-go-server:{커밋 SHA, latest}
 #                 → SSH: git pull → DB 마이그레이션 → 이미지 pull → server 재시작 → 헬스 확인
+#                 → (헬스 실패 시) 직전 server 이미지로 자동 롤백 · 배포는 실패로 남김
 #
 # 서버는 컴파일하지 않는다. 2GB 서버에서 Gradle·npm 빌드가 메모리를 다 먹던 것을 Actions 로 옮겼다.
 # 필요한 저장소 Secrets 는 docs/deploy.md "자동 배포" 절에 있다.
@@ -122,26 +123,58 @@ jobs:
           docker compose --profile migrate run --rm flyway
 
           echo "── 재시작"
+          # 지금 돌고 있는 이미지를 붙잡아 둔다. 태그(latest · SHA)는 위의 pull 로 이미 새 이미지를
+          # 가리키므로 태그가 아니라 컨테이너의 이미지 ID 로 잡고, 'rollback' 태그를 붙여 둔다 —
+          # 이 태그가 있으면 되돌릴 때 GHCR 에서 다시 받을 필요가 없다. 첫 배포라 돌던 것이 없으면 비워 둔다.
+          prev_id=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q server 2>/dev/null)" 2>/dev/null || true)
+          prev_rev=""
+          if [ -n "$prev_id" ]; then
+            docker tag "$prev_id" ghcr.io/swwon-i/where-we-go-server:rollback
+            prev_rev=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$prev_id" 2>/dev/null || true)
+            echo "되돌릴 곳: ${prev_rev:-라벨 없음} (${prev_id:7:12})"
+          fi
           docker compose up -d --no-build server caddy
 
-          echo "── 헬스 확인"
           # 로그인 없이 열린 API 를 compose 내부망으로 부른다. 8080 은 밖에 열려 있지 않다.
-          url='http://server:8080/api/v1/places/nearby?lng=127.0276&lat=37.4979&radius=200'
-          for i in $(seq 1 30); do
-            if docker compose exec -T caddy wget -qO /dev/null "$url" 2>/dev/null; then
-              echo "server 응답 확인 ($SHA)"
-              # 지난 배포의 서버 이미지는 <SHA> 태그가 붙은 채 남아 배포마다 쌓인다. 이 저장소에서 빌드한
-              # 이미지(라벨)만, 3일 지났고 돌고 있지 않은 것만 지운다 — ETL·PostGIS·Caddy 이미지는 건드리지 않는다.
-              # 지운 것도 GHCR 에는 남아 있어 되돌릴 때 다시 받으면 된다.
-              docker image prune -af \
-                --filter "label=org.opencontainers.image.source=https://github.com/swwon-i/Where-we-go" \
-                --filter "until=72h" >/dev/null
-              docker image prune -f >/dev/null
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "server 가 150초 안에 응답하지 않았다" >&2
+          healthy() {
+            local url='http://server:8080/api/v1/places/nearby?lng=127.0276&lat=37.4979&radius=200'
+            for _ in $(seq 1 30); do
+              docker compose exec -T caddy wget -qO /dev/null "$url" 2>/dev/null && return 0
+              sleep 5
+            done
+            return 1
+          }
+
+          echo "── 헬스 확인"
+          if healthy; then
+            echo "server 응답 확인 ($SHA)"
+            # 지난 배포의 서버 이미지는 <SHA> 태그가 붙은 채 남아 배포마다 쌓인다. 이 저장소에서 빌드한
+            # 이미지(라벨)만, 3일 지났고 돌고 있지 않은 것만 지운다 — ETL·PostGIS·Caddy 이미지는 건드리지 않는다.
+            # 지운 것도 GHCR 에는 남아 있어 되돌릴 때 다시 받으면 된다.
+            docker image prune -af               --filter "label=org.opencontainers.image.source=https://github.com/swwon-i/Where-we-go"               --filter "until=72h" >/dev/null
+            docker image prune -f >/dev/null
+            exit 0
+          fi
+
+          echo "server 가 150초 안에 응답하지 않았다 ($SHA)" >&2
           docker compose logs --tail 80 server >&2
+
+          if [ -z "$prev_id" ]; then
+            echo "되돌릴 이전 이미지가 없다(첫 배포) — 손으로 살펴야 한다" >&2
+            exit 1
+          fi
+
+          echo "── 자동 롤백 → ${prev_rev:-이전 이미지}"
+          # 되돌리는 것은 server 이미지뿐이다. 마이그레이션은 되돌리지 않는다(Flyway 는 앞으로만 간다) —
+          # 그래서 마이그레이션은 컬럼·테이블을 더하는 쪽으로만 써서 이전 이미지가 새 스키마에서도 돌게 한다.
+          # 서버 저장소(compose · Caddyfile · ETL)도 새 커밋에 그대로 둔다.
+          export WWG_SERVER_TAG=rollback
+          docker compose up -d --no-build server
+          if healthy; then
+            echo "이전 이미지로 되돌렸고 응답한다. 배포는 실패로 남긴다 — 원인을 고쳐 다시 푸시할 것" >&2
+          else
+            echo "이전 이미지도 응답하지 않는다 — 스키마나 설정 문제일 수 있다. 손으로 살펴야 한다" >&2
+            docker compose logs --tail 40 server >&2
+          fi
           exit 1
           REMOTE
